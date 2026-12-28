@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>Buendel.ico</ApplicationIcon>
+    <AssemblyName>Buendel</AssemblyName>
+    <RootNamespace>Buendel</RootNamespace>
+    <Product>Bündel</Product>
+    <AssemblyTitle>Bündel</AssemblyTitle>
+    <Description>Rechnet zusammen mit deinen Handys an einer KI.</Description>
+    <Version>2.6.0</Version>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <SatelliteResourceLanguages>de</SatelliteResourceLanguages>
+    <DebugType>none</DebugType>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
+    <DefaultItemExcludes>$(DefaultItemExcludes);kern/**;paket/**;engine/**;bilder/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
+    <ProjectReference Include="paket/Paket.csproj" />
+    <EmbeddedResource Include="start.html" LogicalName="start.html" />
+    <EmbeddedResource Include="Buendel.ico" LogicalName="Buendel.ico" />
+  </ItemGroup>
+  <!-- An dieser Prüfsumme erkennt das Programm, ob es den Kern neu auspacken muss. -->
+  <Target Name="KernStand" BeforeTargets="GetAssemblyAttributes">
+    <GetFileHash Files="paket/kern.zip" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="KernHash" />
+    </GetFileHash>
+    <ItemGroup>
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+        <_Parameter1>Kern</_Parameter1>
+        <_Parameter2>$(KernHash)</_Parameter2>
+      </AssemblyAttribute>
+    </ItemGroup>
+  </Target>
+  <!-- WebView2 bringt auch die WPF-Fassung mit. Die braucht dieses Programm nicht. -->
+  <Target Name="OhneWpf" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+</Project>

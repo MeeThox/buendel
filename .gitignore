@@ -1,0 +1,11 @@
+node_modules
+build
+dist
+bin
+obj
+.gradle
+.kotlin
+.idea
+local.properties
+*.log
+kern.zip

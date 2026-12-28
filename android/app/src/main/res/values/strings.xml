@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Bündel</string>
+    <string name="start_failed">Bündel konnte nicht starten.\n\n%1$s</string>
+    <string name="back_again">Noch einmal zurück beendet Bündel</string>
+    <string name="no_camera">Dafür gibt es auf diesem Handy keine passende App.</string>
+    <string name="bad_photo">Dieses Foto lässt sich nicht öffnen.</string>
+</resources>
