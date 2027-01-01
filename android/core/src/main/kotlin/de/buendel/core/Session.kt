@@ -9,7 +9,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
 /** Ein Bündel in Betrieb. Lebt auf dem Gerät, auf dem gestartet wurde: dem Chef. */
-internal class Session(private val node: Node, val spec: ModelSpec, private val mode: Mode, private val even: Boolean) {
+internal class Session(private val node: Node, val spec: ModelSpec, val mode: Mode, private val even: Boolean) {
     val id = randomToken(8)
     val apiKey = randomToken()
 
@@ -211,7 +211,7 @@ internal class Session(private val node: Node, val spec: ModelSpec, private val 
         paused = false
     }
 
-    // ---- Team: jedes Gerät hat das ganze Modell und denkt selbst mit ----
+    // ---- Team: dieses Gerät leitet, die anderen erledigen Aufgaben, jedes mit seinem eigenen Modell ----
 
     private fun runTeam() {
         var failures = 0
@@ -226,7 +226,7 @@ internal class Session(private val node: Node, val spec: ModelSpec, private val 
             update {
                 copy(
                     phase = Phase.STARTING, step = if (cards) "Modell kommt in den Arbeitsspeicher" else NO_CARD, progress = null,
-                    context = context, members = listOf(Member(self.id, self.name)),
+                    context = context, members = listOf(Member(self.id, self.name, model = spec.id)),
                 )
             }
             val server = EngineProcess.server(node.platform, node.store.file(spec), spec.id, apiKey, context, card, onLine = ::readLog)
@@ -248,20 +248,22 @@ internal class Session(private val node: Node, val spec: ModelSpec, private val 
         }
     }
 
-    /** Holt jedes passende Gerät ins Team. Wer später dazukommt, macht ab dann mit. */
+    /** Holt jedes Gerät ins Team, das ein passendes Modell hat. Wer später dazukommt oder ein anderes nimmt, macht ab dann damit mit. */
     private fun invite() {
-        val team = node.helpers(id).filter { Planner.fitsAlone(spec.bytes, slot(it.info!!)) || it.info!!.job?.session == id }
-        for (peer in team) {
-            if (peer.info!!.job?.session == id) continue
+        val team = node.helpers(id).mapNotNull { peer -> node.teamPick(peer.info!!)?.let { peer to it.id } }
+        for ((peer, model) in team) {
+            val job = peer.info!!.job?.takeIf { it.session == id }
+            // Ältere Fassungen nennen ihr Modell nicht. Sie behalten, was sie haben.
+            if (job != null && (job.model == null || job.model == model)) continue
             runCatching {
-                node.call(peer, "POST", "/peer/solo", json.encodeToString(SoloRequest.serializer(), SoloRequest(id, spec.id)))
+                node.call(peer, "POST", "/peer/solo", json.encodeToString(SoloRequest.serializer(), SoloRequest(id, model)))
             }.onFailure { node.log("${peer.name} macht nicht mit: ${it.message}") }
         }
         update {
             copy(
-                members = members.take(1) + team.map {
-                    val job = it.info!!.job?.takeIf { job -> job.session == id }
-                    Member(it.id, it.name, job?.phase ?: Phase.STARTING, job?.error ?: job?.step ?: "Wird vorbereitet")
+                members = members.take(1) + team.map { (peer, model) ->
+                    val job = peer.info!!.job?.takeIf { it.session == id }
+                    Member(peer.id, peer.name, job?.phase ?: Phase.STARTING, job?.error ?: job?.step ?: "Wird vorbereitet", model = job?.model ?: model)
                 },
             )
         }

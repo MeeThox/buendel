@@ -188,7 +188,7 @@ internal class Programs(private val node: Node) {
 
     private fun base64(file: File) = Base64.getEncoder().encodeToString(file.readBytes())
 
-    /** Alle Geräte schreiben einen Entwurf, eines fasst zusammen. Das Programm sieht nur die fertige Antwort. */
+    /** Der Leiter verteilt die Arbeit an die anderen Geräte. Das Programm sieht nur die fertige Antwort. */
     private fun team(exchange: Exchange, waiting: Waiting, body: JsonObject) {
         val model = waiting.until(Task { ready("", it) }).modelId + TEAM
         val messages = body.getValue("messages").jsonArray.map { Message(it.jsonObject.text("role"), plainText(it.jsonObject["content"])) }
@@ -200,12 +200,12 @@ internal class Programs(private val node: Node) {
             }
         }.toString()
         if (!body.flag("stream")) {
-            val answer = waiting.until(Task { collect(AskRequest(messages), it) })
+            val answer = waiting.until(Task { collect(AskRequest(messages, modern = true), it) })
             return exchange.json(part("chat.completion", "stop", "message", buildJsonObject { put("role", "assistant"); put("content", answer) }))
         }
         val sink = exchange.events()
         var signed = System.nanoTime()
-        node.chat.ask(AskRequest(messages)) { event ->
+        node.chat.ask(AskRequest(messages, modern = true)) { event ->
             if (event.type == "error") throw IOException(event.text)
             if (event.type == "text") {
                 sink.send(part("chat.completion.chunk", null, "delta", buildJsonObject { put("role", "assistant"); put("content", event.text) }))
@@ -257,8 +257,8 @@ internal class Programs(private val node: Node) {
             "initialize" -> buildJsonObject {
                 put("protocolVersion", params?.text("protocolVersion")?.takeIf { it in MCP_VERSIONS } ?: MCP_VERSIONS.last())
                 putJsonObject("capabilities") { putJsonObject("tools") {} }
-                putJsonObject("serverInfo") { put("name", "buendel"); put("title", "Bündel"); put("version", "2.6") }
-                put("instructions", "Bündel ist ein Sprachmodell, das ohne Cloud auf den eigenen Geräten des Nutzers läuft. Es kennt keine Dateien: Gib ihm im Feld kontext mit, was es wissen muss. Mit buendel_bild entstehen auch Bilder auf dem PC des Nutzers.")
+                putJsonObject("serverInfo") { put("name", "buendel"); put("title", "Bündel"); put("version", "2.7") }
+                put("instructions", "Bündel ist ein Sprachmodell, das ohne Cloud auf den eigenen Geräten des Nutzers läuft. Es kennt keine Dateien: Gib ihm im Feld kontext mit, was es wissen muss. Mit buendel_bild entstehen auch Bilder.")
             }
             "ping" -> buildJsonObject {}
             "tools/list" -> json.parseToJsonElement(TOOLS)
@@ -286,7 +286,7 @@ internal class Programs(private val node: Node) {
                     val question = arguments.text("frage").ifBlank { throw IOException("Das Feld frage fehlt.") }
                     val context = arguments.text("kontext")
                     ready("", task)
-                    collect(AskRequest(listOf(Message("user", if (context.isBlank()) question else "$context\n\n---\n$question")), arguments.flag("gruendlich")), task)
+                    collect(AskRequest(listOf(Message("user", if (context.isBlank()) question else "$context\n\n---\n$question")), arguments.flag("gruendlich"), modern = true), task)
                 }
                 "buendel_status" -> status()
                 "buendel_modelle" -> node.state(false).models.joinToString("\n") {
@@ -327,7 +327,9 @@ internal class Programs(private val node: Node) {
             Phase.STARTING -> "startet gerade"
             Phase.FAILED -> "ist gescheitert: ${session.error}"
         }
-        return "Geräte: $devices. ${node.store.spec(session.modelId).name} $phase.$pictures"
+        val helpers = session.members.filter { it.id != session.chief && it.phase == Phase.READY }.joinToString { "${it.name} mit ${it.model?.let(node.store::spec)?.name ?: "demselben Modell"}" }
+        val team = if (session.mode != Mode.TEAM || helpers.isEmpty()) "" else " Es leitet das Team, die Aufgaben erledigen: $helpers."
+        return "Geräte: $devices. ${node.store.spec(session.modelId).name} $phase.$team$pictures"
     }
 
     // ---- Warten ----
@@ -478,14 +480,14 @@ internal class Programs(private val node: Node) {
 
         private val TOOLS = """{"tools":[
             {"name":"buendel_fragen","title":"Bündel fragen",
-             "description":"Stellt dem lokalen Sprachmodell eine Frage oder Aufgabe und gibt seine Antwort zurück. Geeignet für Texte, Erklärungen, Zusammenfassungen, Übersetzungen und kleinere Code-Aufgaben. Nichts davon verlässt die Geräte des Nutzers. Das Modell sieht weder Dateien noch frühere Fragen. Eine Antwort kann einige Minuten dauern.",
+             "description":"Stellt dem lokalen Sprachmodell eine Frage oder Aufgabe und gibt seine Antwort zurück. Läuft ein Team, arbeitet der Leiter eine größere Idee aus und verteilt sie auf die Geräte. Geeignet für Texte, Erklärungen, Zusammenfassungen, Übersetzungen und kleinere Code-Aufgaben. Nichts davon verlässt die Geräte des Nutzers. Das Modell sieht weder Dateien noch frühere Fragen. Eine Antwort kann einige Minuten dauern.",
              "inputSchema":{"type":"object","properties":{
                "frage":{"type":"string","description":"Die Frage oder Aufgabe, vollständig formuliert"},
                "kontext":{"type":"string","description":"Text oder Code, auf den sich die Frage bezieht"},
                "gruendlich":{"type":"boolean","description":"Vor der Antwort länger nachdenken. Besser bei kniffligen Aufgaben, dauert aber deutlich länger"}},"required":["frage"]},
              "annotations":{"readOnlyHint":true,"openWorldHint":false}},
             {"name":"buendel_bild","title":"Bild rechnen",
-             "description":"Rechnet auf den Geräten des Nutzers ein neues Bild nach einer Beschreibung und gibt es zurück, zusammen mit dem Pfad der PNG-Datei. Geeignet für Illustrationen, Fotos, Hintergründe, Texturen und Entwürfe für Symbole. Der Hintergrund ist nie durchsichtig. Dauert auf einem PC mit Grafikkarte etwa eine Minute, auf einem Handy mehrere. Ein großes Sprachmodell macht so lange Pause.",
+             "description":"Rechnet auf den Geräten des Nutzers ein neues Bild nach einer Beschreibung und gibt es zurück, zusammen mit dem Pfad der PNG-Datei. Geeignet für Illustrationen, Fotos, Hintergründe, Texturen und Entwürfe für Symbole. Der Hintergrund ist nie durchsichtig. Dauert auf einem Handy mehrere Minuten, auf einem PC mit Grafikkarte etwa eine. Ein großes Sprachmodell macht so lange Pause.",
              "inputSchema":{"type":"object","properties":{
                "beschreibung":{"type":"string","description":"Was zu sehen sein soll: Motiv, Umgebung, Licht, Stil. Je genauer, desto besser. Soll Text im Bild stehen, setze ihn in Anführungszeichen"},
                "format":{"type":"string","enum":["quadrat","hoch","quer"],"description":"quadrat ist 1024x1024, hoch 832x1216, quer 1216x832. Ein Handy rechnet halb so breit und hoch. Ohne Angabe quadrat"}},"required":["beschreibung"]},

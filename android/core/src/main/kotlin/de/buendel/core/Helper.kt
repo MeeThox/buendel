@@ -39,11 +39,12 @@ internal class Helper(private val node: Node) {
         }
     }
 
-    /** Lädt das ganze Modell und denkt selbst mit. Läuft im Hintergrund weiter. */
+    /** Lädt sein eigenes Modell und erledigt damit Aufgaben für den Leiter. Läuft im Hintergrund weiter. */
     @Synchronized
     fun think(session: String, chief: String, spec: ModelSpec) {
-        begin(session, chief, Mode.TEAM)
-        val mine = { job?.session == session }
+        begin(session, chief, Mode.TEAM, spec.id)
+        val order = job
+        val mine = { job?.let { it.session == session && it.model == order?.model } == true }
         background("solo") {
             try {
                 node.store.start(spec) { node.sources(spec) }
@@ -60,7 +61,11 @@ internal class Helper(private val node: Node) {
                         EngineProcess.server(node.platform, node.store.file(spec), spec.id, key, card = card).also { engine = it }
                     }
                     while (mine() && server.alive && !server.healthy()) Thread.sleep(300)
-                    if (server.alive) finish(session, Phase.READY, null)
+                    if (mine() && server.alive) {
+                        step(session, "Wird kurz getestet")
+                        server.speed(key)?.let { node.measured(spec.id, it) }
+                        if (mine()) finish(session, Phase.READY, null)
+                    }
                     while (mine() && !server.ended(1000)) Unit
                     if (!mine()) return@background
                     if (card == null) throw IOException("Das Modell ist abgestürzt. ${server.trouble()}")
@@ -76,11 +81,11 @@ internal class Helper(private val node: Node) {
         }
     }
 
-    private fun begin(session: String, chief: String, mode: Mode) {
+    private fun begin(session: String, chief: String, mode: Mode, model: String? = null) {
         if (node.studio.busy) throw HttpError(409, "${node.name} rechnet gerade ein Bild.")
         stop()
         chiefSeen = System.nanoTime()
-        job = JobInfo(session, chief, mode, Phase.STARTING, "Wird vorbereitet")
+        job = JobInfo(session, chief, mode, Phase.STARTING, "Wird vorbereitet", model = model)
     }
 
     @Synchronized

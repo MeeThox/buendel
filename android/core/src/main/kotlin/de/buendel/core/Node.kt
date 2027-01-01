@@ -40,6 +40,7 @@ class Node(
     internal val helper = Helper(this)
     internal val chat = Chat(this)
     internal val studio = Studio(this, File(platform.dataDir, "bilder"))
+    private val lineup = Lineup(catalog)
     private val api = Api(this)
     internal val programs = Programs(this)
     internal val updater = platform.updates?.let { Updater(it, File(platform.dataDir, "update"), platform::log) }
@@ -308,10 +309,15 @@ class Node(
     @Synchronized
     internal fun run(modelId: String, wanted: Mode?, even: Boolean) {
         val spec = store.spec(modelId)
-        // Was hier ganz hineinpasst, läuft hier am schnellsten. Wer es auch allein schafft, denkt im Team mit.
+        // Was hier ganz hineinpasst, läuft hier am schnellsten, und die anderen Geräte helfen im Team.
         val mode = wanted ?: if (Planner.fitsAlone(spec.bytes, info().slot)) Mode.TEAM else Mode.SPLIT
         stopped = false
         if (config.lastModel != modelId) configure { copy(lastModel = modelId) }
+        if (mode == Mode.TEAM) {
+            if (config.team != modelId) configure { copy(team = modelId) }
+            // Ist ein PC da, der leiten kann, hilft das Handy mit diesem Modell.
+            if (wanted == null && platform.kind != "pc") teamLeader()?.let { boss -> if (boss.kind == "pc") return hand(boss) }
+        }
         // Es gibt immer nur ein Bündel in Betrieb. Der letzte Start gewinnt.
         stopSession()
         helper.stop()
@@ -321,6 +327,51 @@ class Node(
         refreshPeers()
         session = Session(this, spec, mode, even).also { it.start() }
     }
+
+    // ---- Team ----
+
+    private fun devices() = listOf(info()) + peers().filter { it.online && it.info?.engine == ENGINE_VERSION }.map { it.info!! }
+
+    private fun teamLeader() = lineup.leader(devices())
+
+    /** Das Modell, mit dem ein Gerät im Team arbeitet. */
+    internal fun teamPick(info: NodeInfo): ModelSpec? = lineup.pick(info, devices().flatMap { it.models }.toSet())
+
+    /** Startet das Team auf dem Gerät, das es leiten soll. */
+    internal fun startTeam() {
+        refreshPeers()
+        val boss = teamLeader() ?: throw HttpError(409, "Noch hat kein Gerät ein Modell, mit dem es das Team leiten kann. Lade zuerst eins.")
+        if (boss.id == id) lead() else hand(boss)
+    }
+
+    private fun hand(boss: NodeInfo) {
+        val peer = peers().firstOrNull { it.id == boss.id } ?: throw HttpError(409, "${boss.name} ist gerade nicht verbunden.")
+        call(peer, "POST", "/peer/team/start", "{}")
+        refreshPeers()
+    }
+
+    internal fun lead() {
+        val spec = lineup.pick(info()) ?: throw HttpError(409, "Auf $name fehlt noch ein Modell, das hineinpasst.")
+        run(spec.id, Mode.TEAM, false)
+    }
+
+    /** Gibt einem Gerät im Bündel ein Modell für das Team. Liegt es dort noch nicht, wird es geladen. Null heißt: das passendste. */
+    internal fun choose(device: String, modelId: String?) {
+        if (device != id) {
+            val peer = peers().firstOrNull { it.id == device && it.online } ?: throw HttpError(409, "Dieses Gerät ist gerade nicht verbunden.")
+            call(peer, "POST", "/peer/team/model", json.encodeToString(ModelChoice.serializer(), ModelChoice(device, modelId)))
+            return refreshPeers()
+        }
+        val spec = modelId?.let(store::spec)
+        if (spec != null && !Planner.fitsAlone(spec.bytes, info().slot)) throw HttpError(409, "${spec.name} ist für $name zu groß.")
+        configure { copy(team = modelId) }
+        if (spec != null && !store.has(spec)) store.start(spec) { sources(spec) }
+        val running = session?.takeIf { it.mode == Mode.TEAM } ?: return
+        val next = lineup.pick(info())
+        if (next != null && next != running.spec) run(next.id, Mode.TEAM, false)
+    }
+
+    internal fun measured(modelId: String, perSecond: Double) = configure { copy(speeds = speeds + (modelId to perSecond)) }
 
     @Synchronized
     internal fun stopSession() {
@@ -394,7 +445,7 @@ class Node(
             battery = power.battery, charging = power.charging, thermal = power.thermal,
             models = store.installed(), downloads = store.downloads(), job = helper.job, session = session?.info,
             card = card?.takeIf { config.card && it.room > 0 }?.let { CardInfo(it.name, it.room) },
-            studio = studio.info(),
+            studio = studio.info(), leads = true, team = config.team, speeds = config.speeds,
         )
     }
 
@@ -418,6 +469,7 @@ class Node(
         return when {
             studio.busy -> "Rechnet ein Bild"
             studio.working -> "Wartet auf ein Bild"
+            helper.job?.phase == Phase.READY && helper.job?.mode == Mode.TEAM -> "Hilft im Team"
             running?.phase == Phase.READY && helper.job != null -> "Rechnet mit an $model"
             running?.phase == Phase.READY -> "$model läuft auf ${running.members.size.let { if (it == 1) "einem Gerät" else "$it Geräten" }}"
             load != null -> "Lädt ein Modell, ${load.done * 100 / load.total} %"
@@ -446,12 +498,16 @@ class Node(
                 ModelView(
                     spec.id, spec.name, spec.maker, spec.params, spec.bytes, spec.note,
                     installed = spec.id in self.models, fit = Planner.fit(spec.bytes, slots),
-                    alone = Planner.fitsAlone(spec.bytes, self.slot), solo = slots.count { Planner.fitsAlone(spec.bytes, it) },
+                    alone = Planner.fitsAlone(spec.bytes, self.slot),
                     missing = Planner.missing(spec.bytes, slots),
                     recommended = spec === best, download = self.downloads.firstOrNull { it.modelId == spec.id }, partial = store.partial(spec),
                 )
             },
             studio = studio.view(),
+            team = devices().let { all ->
+                val around = all.flatMap { it.models }.toSet()
+                TeamView(lineup.leader(all)?.id, all.map { TeamPart(it.id, lineup.pick(it, around)?.id, it.team != null, lineup.best(it)?.id, lineup.fitting(it).map(ModelSpec::id)) })
+            },
             pc = if (local) PcAccess(config.pcAccess, api.pin, config.apiKey) else null,
             card = card?.let { CardView(it.name, config.card) },
             update = updater?.info?.takeIf { local },

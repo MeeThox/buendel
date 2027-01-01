@@ -18,6 +18,10 @@ private data class JoinRequest(val code: String, val address: String? = null)
 @Serializable
 private data class RunRequest(val modelId: String, val mode: Mode? = null, val even: Boolean = false)
 
+/** Welches Modell ein Gerät im Team nimmt. Ohne [model] das passendste. */
+@Serializable
+internal data class ModelChoice(val device: String, val model: String? = null)
+
 @Serializable
 private data class AddressRequest(val address: String)
 
@@ -108,6 +112,8 @@ internal class Api(private val node: Node) {
             }
             route.startsWith("DELETE pictures/") -> node.studio.forget(route.substringAfter("pictures/"))
             route == "POST run" -> exchange.read(RunRequest.serializer()).let { node.run(it.modelId, it.mode, it.even) }
+            route == "POST team" -> node.startTeam()
+            route == "POST team/model" -> exchange.read(ModelChoice.serializer()).let { node.choose(it.device, it.model) }
             route == "POST stop" -> node.stopAnywhere()
             route == "POST models/$modelId/load" -> node.store.spec(modelId).let { spec -> node.store.start(spec) { node.sources(spec) } }
             route == "POST models/$modelId/pause" -> node.store.cancel(modelId)
@@ -197,6 +203,12 @@ internal class Api(private val node: Node) {
                 val wanted = exchange.read(PauseRequest.serializer()).session
                 val paused = node.session?.takeIf { it.id == wanted }?.pause() ?: true
                 return exchange.json(json.encodeToString(PauseAnswer.serializer(), PauseAnswer(paused)))
+            }
+            route == "team/start" -> node.lead()
+            route == "team/model" -> node.choose(node.id, exchange.read(ModelChoice.serializer()).model)
+            route == "depict" -> {
+                val text = if (node.session == null) null else node.chat.depict(exchange.read(DepictRequest.serializer()).idea)
+                return exchange.json(json.encodeToString(DepictAnswer.serializer(), DepictAnswer(text)))
             }
             route == "worker" -> exchange.read(WorkerRequest.serializer()).let { node.helper.work(it, chiefOf(it.session)) }
             route == "solo" -> exchange.read(SoloRequest.serializer()).let {

@@ -1,5 +1,6 @@
 package de.buendel.core
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
@@ -16,8 +17,6 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 /** Beantwortet Fragen mit dem laufenden Bündel. */
 internal class Chat(private val node: Node) {
@@ -51,112 +50,55 @@ internal class Chat(private val node: Node) {
         if (request.messages.none { it.role == "user" }) throw HttpError(400, "Die Frage fehlt.")
         val chief = Endpoint(engine.port, session.apiKey)
         val context = session.info.context
-        val history = trim(request.messages.filter { it.role == "user" || it.role == "assistant" }, (context - 3000) * 3)
+        val history = trim(request.messages.filter { it.role == "user" || it.role == "assistant" }, (context - reply(context) - 1000) * 3)
         // Programme bringen eigene Anweisungen mit.
         val orders = request.messages.filter { it.role == "system" || it.role == "developer" }.joinToString("\n\n") { it.content }.ifBlank { SYSTEM }
-        val team = session.info.members.filter { it.phase == Phase.READY }
-        emit(ChatEvent("members", members = team))
-        val messages = if (session.info.mode == Mode.TEAM && team.size > 1) {
-            val drafts = collect(chief, team, orders, trim(history), request.think, emit)
-            if (drafts.size > 1) merged(orders, history, drafts) else listOf(Message("system", orders)) + history
-        } else {
-            listOf(Message("system", orders)) + history
-        }
-        val stats = local(chief, body(messages, request.think, minOf(4096, context / 4), 0.6)).use { stream(it.inputStream, emit) }
+        val now = session.info
+        val led = now.mode == Mode.TEAM && now.members.count { it.phase == Phase.READY } > 1
+        if (!led) emit(ChatEvent("members", members = now.members.filter { it.phase == Phase.READY }))
+        val prepared = if (led) Lead(node, chief, now, request.modern, emit).prepare(orders, history) else null
+        val messages = prepared ?: (listOf(Message("system", orders)) + history)
+        val stats = local(chief, body(messages, request.think, reply(context), 0.6)).use { stream(it.inputStream, emit) }
         emit(ChatEvent("done", tokens = stats.tokens, perSecond = stats.perSecond))
     }
 
-    /** Alle Handys schreiben gleichzeitig einen Entwurf. Wer zu lange braucht oder ausfällt, wird übergangen. */
-    private fun collect(
-        chief: Endpoint, team: List<Member>, orders: String, history: List<Message>, think: Boolean, emit: (ChatEvent) -> Unit,
-    ): List<String> {
-        val drafts = ConcurrentHashMap<Int, String>()
-        val open = ConcurrentHashMap<Int, AutoCloseable>()
-        val began = System.nanoTime()
-        val threads = team.mapIndexed { i, member ->
-            background("draft-${member.name}") {
-                val text = StringBuilder()
+    /** Arbeitet eine Idee zu einer Bildbeschreibung aus. Null, wenn gerade kein Team läuft oder es nicht klappt. */
+    fun depict(idea: String): String? = try {
+        val session = node.session
+        if (session != null) {
+            val engine = session.engine
+            if (session.info.mode != Mode.TEAM || session.info.phase != Phase.READY || engine == null) null
+            else Endpoint(engine.port, session.apiKey).let { chief ->
+                node.answering.incrementAndGet()
                 try {
-                    val role = ROLES[i % ROLES.size]
-                    val body = body(listOf(Message("system", "$orders $role")) + history, think, 700, 0.6 + 0.1 * (i % 3))
-                    val source: Pair<InputStream, AutoCloseable> = if (member.id == node.id) {
-                        local(chief, body).let { it.inputStream to it }
-                    } else {
-                        val peer = node.peers().first { it.id == member.id }
-                        val response = node.open(peer, "POST", "/peer/complete", body, readMs = ANSWER_TIMEOUT)
-                        if (response.status != 200) response.use { throw IOException(errorText(it.text())) }
-                        response.body to response
-                    }
-                    open[i] = source.second
-                    source.second.use {
-                        stream(source.first) {
-                            if (it.type == "text") {
-                                text.append(it.text)
-                                emit(ChatEvent("draft", it.text, member.id))
-                            }
-                        }
-                    }
-                    if (text.isNotBlank()) drafts[i] = text.toString()
-                    runCatching { emit(ChatEvent("draft-done", member = member.id)) }
-                } catch (e: Exception) {
-                    node.log("Entwurf von ${member.name} fehlt: ${e.message}")
-                    runCatching { emit(ChatEvent("draft-done", member = member.id, text = "ausgefallen")) }
+                    val text = StringBuilder()
+                    val messages = listOf(Message("system", DEPICT), Message("user", idea))
+                    local(chief, body(messages, false, 400, 0.6), DEPICT_TIMEOUT).use { line -> stream(line.inputStream) { if (it.type == "text") text.append(it.text) } }
+                    text.toString().trim().ifEmpty { null }
+                } finally {
+                    node.answering.decrementAndGet()
                 }
             }
-        }
-        // Höchstens dreimal so lange warten wie auf das schnellste Handy.
-        var limit = TimeUnit.MILLISECONDS.toNanos(ANSWER_TIMEOUT.toLong())
-        var first = true
-        while (threads.any { it.isAlive } && System.nanoTime() - began < limit) {
-            Thread.sleep(50)
-            if (first && drafts.isNotEmpty()) {
-                first = false
-                limit = maxOf((System.nanoTime() - began) * 3, 20_000_000_000)
+        } else {
+            readyChief()?.takeIf { it.info?.leads == true && it.info?.session?.mode == Mode.TEAM }?.let { chief ->
+                val body = json.encodeToString(DepictRequest.serializer(), DepictRequest(idea))
+                json.decodeFromString(DepictAnswer.serializer(), node.call(chief, "POST", "/peer/depict", body, DEPICT_TIMEOUT)).text
             }
         }
-        open.forEach { (i, connection) -> if (threads[i].isAlive) runCatching { connection.close() } }
-        return drafts.toSortedMap().values.toList()
+    } catch (e: IOException) {
+        node.log("Die Bildidee bleibt, wie sie ist: ${e.message}")
+        null
     }
-
-    private fun merged(orders: String, history: List<Message>, drafts: List<String>): List<Message> {
-        val room = 12_000 / drafts.size
-        val text = buildString {
-            append(history.last().content).append("\n\n---\n")
-            drafts.forEachIndexed { i, draft -> append("Entwurf ").append(i + 1).append(":\n").append(draft.take(room)).append("\n\n") }
-            append("---\nSchreibe jetzt die endgültige Antwort.")
-        }
-        return listOf(Message("system", "$orders $MERGE")) + trim(history.dropLast(1), 4_000) + Message("user", text)
-    }
-
-    /** Ältere Nachrichten fallen weg, bevor das Gedächtnis des Modells überläuft. */
-    private fun trim(messages: List<Message>, limit: Int = 15_000): List<Message> {
-        var room = limit
-        val kept = messages.takeLastWhile { room -= it.content.length; room >= 0 }
-        return kept.dropWhile { it.role != "user" }.ifEmpty { messages.takeLast(1).map { it.copy(content = it.content.takeLast(limit)) } }
-    }
-
-    private fun body(messages: List<Message>, think: Boolean, limit: Int, temperature: Double) = buildJsonObject {
-        putJsonArray("messages") {
-            messages.forEach { add(buildJsonObject { put("role", it.role); put("content", it.content) }) }
-        }
-        put("stream", true)
-        put("max_tokens", if (think) limit * 2 else limit)
-        put("temperature", temperature)
-        putJsonObject("chat_template_kwargs") {
-            put("enable_thinking", think)
-            put("reasoning_effort", if (think) "high" else "low")
-        }
-    }.toString()
 
     class Connection(private val http: HttpURLConnection) : AutoCloseable {
         val inputStream: InputStream = http.inputStream
         override fun close() = http.disconnect()
     }
 
-    fun local(endpoint: Endpoint, body: String): Connection {
+    fun local(endpoint: Endpoint, body: String, readMs: Int = ANSWER_TIMEOUT): Connection {
         val http = URL("http://127.0.0.1:${endpoint.port}/v1/chat/completions").openConnection() as HttpURLConnection
         http.connectTimeout = 3000
-        http.readTimeout = ANSWER_TIMEOUT
+        http.readTimeout = readMs
         http.doOutput = true
         http.setRequestProperty("Content-Type", "application/json")
         http.setRequestProperty("Authorization", "Bearer ${endpoint.apiKey}")
@@ -167,10 +109,10 @@ internal class Chat(private val node: Node) {
         return Connection(http)
     }
 
-    private class Stats(val tokens: Int?, val perSecond: Double?)
+    class Stats(val tokens: Int?, val perSecond: Double?)
 
     /** Liest den Antwortstrom von llama.cpp und reicht jedes Stück weiter. */
-    private fun stream(input: InputStream, emit: (ChatEvent) -> Unit): Stats {
+    fun stream(input: InputStream, emit: (ChatEvent) -> Unit): Stats {
         var timings: JsonObject? = null
         eachEvent(input) { data ->
             if (data == "[DONE]") return@eachEvent
@@ -188,22 +130,48 @@ internal class Chat(private val node: Node) {
         input.bufferedReader().forEachLine { if (it.startsWith("data: ")) handle(it.substring(6)) }
     }
 
-    private fun errorText(raw: String): String = runCatching {
-        val error = json.parseToJsonElement(raw).jsonObject.getValue("error")
-        (error as? JsonObject)?.get("message")?.jsonPrimitive?.content ?: error.jsonPrimitive.content
-    }.getOrDefault(raw.take(300))
-
-    private companion object {
+    internal companion object {
         const val ANSWER_TIMEOUT = 600_000
+        private const val DEPICT_TIMEOUT = 90_000
         const val SYSTEM = "Du bist Bündel, ein hilfreicher Assistent. Du läufst ohne Cloud auf den Geräten des Nutzers. " +
             "Antworte in der Sprache der Frage, klar und ohne Umschweife. Schreibe Formeln als normalen Text, nie als LaTeX."
-        const val MERGE = "Zu der Frage liegen mehrere unabhängige Entwürfe vor. Vergleiche sie, behalte das Richtige, " +
-            "verbessere Fehler und Widersprüche und schreibe eine einzige gute Antwort. Erwähne die Entwürfe nicht."
-        val ROLES = listOf(
-            "Beantworte die Frage direkt und vollständig.",
-            "Prüfe jeden Schritt und rechne nach, bevor du dich festlegst.",
-            "Achte besonders auf Ausnahmen, Nachteile und Einzelheiten, die leicht übersehen werden.",
-            "Erkläre vom Einfachen zum Schwierigen und nenne ein konkretes Beispiel.",
-        )
+        private const val DEPICT = "Der Nutzer nennt dir eine Idee für ein Bild. Arbeite sie zu einer Bildbeschreibung aus, nach der ein Bildprogramm malt. " +
+            "Beschreibe in zwei bis vier Sätzen, was zu sehen ist: Motiv, Umgebung, Bildausschnitt, Licht, Farben und Stil. Behalte alles, was der Nutzer festlegt, und erfinde nichts, was dem widerspricht. " +
+            "Soll Text im Bild stehen, übernimm ihn wörtlich in Anführungszeichen. Antworte nur mit der Beschreibung, in der Sprache des Nutzers."
+
+        /** So lang darf eine Antwort werden, in Token. */
+        fun reply(context: Int) = minOf(4096, context / 4)
+
+        /** Ältere Nachrichten fallen weg, bevor das Gedächtnis des Modells überläuft. */
+        fun trim(messages: List<Message>, limit: Int): List<Message> {
+            var room = limit
+            val kept = messages.takeLastWhile { room -= it.content.length; room >= 0 }
+            return kept.dropWhile { it.role != "user" }.ifEmpty { messages.takeLast(1).map { it.copy(content = it.content.takeLast(limit)) } }
+        }
+
+        fun body(messages: List<Message>, think: Boolean, limit: Int, temperature: Double, shape: JsonObject? = null) = buildJsonObject {
+            putJsonArray("messages") {
+                messages.forEach { add(buildJsonObject { put("role", it.role); put("content", it.content) }) }
+            }
+            put("stream", true)
+            put("max_tokens", if (think) limit * 2 else limit)
+            put("temperature", temperature)
+            shape?.let { put("response_format", it) }
+            putJsonObject("chat_template_kwargs") {
+                put("enable_thinking", think)
+                put("reasoning_effort", if (think) "high" else "low")
+            }
+        }.toString()
+
+        fun errorText(raw: String): String = runCatching {
+            val error = json.parseToJsonElement(raw).jsonObject.getValue("error")
+            (error as? JsonObject)?.get("message")?.jsonPrimitive?.content ?: error.jsonPrimitive.content
+        }.getOrDefault(raw.take(300))
     }
 }
+
+@Serializable
+internal data class DepictRequest(val idea: String)
+
+@Serializable
+internal data class DepictAnswer(val text: String? = null)

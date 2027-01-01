@@ -29,8 +29,14 @@ data class NodeInfo(
     val job: JobInfo? = null,
     val session: SessionInfo? = null,
     val card: CardInfo? = null,
-    /** Nur bei PCs, die Bilder rechnen können. */
+    /** Nur bei Geräten, die Bilder rechnen können. */
     val studio: StudioInfo? = null,
+    /** Wahr ab 2.7. Vorher konnte ein Gerät noch kein Team leiten. */
+    val leads: Boolean = false,
+    /** Das Modell, das der Nutzer diesem Gerät im Team gegeben hat. Null heißt: das passendste. */
+    val team: String? = null,
+    /** So viele Token pro Sekunde hat dieses Gerät mit einem Modell geschrieben. */
+    val speeds: Map<String, Double> = emptyMap(),
 ) {
     val slot get() = Slot(id, budget, fast = kind == "pc", free = ramFree, card = card?.room ?: 0)
 }
@@ -51,6 +57,8 @@ data class JobInfo(
     val phase: Phase,
     val step: String = "",
     val error: String? = null,
+    /** Im Team hat jedes Gerät sein eigenes Modell. */
+    val model: String? = null,
 )
 
 /** Ein laufendes Bündel, beschrieben vom Chef. */
@@ -89,6 +97,8 @@ data class Member(
     val loaded: Long = 0,
     /** So viel davon liegt auf der Grafikkarte. */
     val card: Long = 0,
+    /** Nur im Team. */
+    val model: String? = null,
 )
 
 @Serializable
@@ -114,8 +124,6 @@ data class ModelView(
     val fit: Fit,
     /** Passt auf dieses Gerät allein. */
     val alone: Boolean,
-    /** Auf so viele Geräte passt es jeweils ganz. */
-    val solo: Int,
     /** So viel Arbeitsspeicher fehlt dem Bündel. */
     val missing: Long,
     val recommended: Boolean,
@@ -123,6 +131,22 @@ data class ModelView(
     /** So viele Bytes liegen von einem unterbrochenen Download schon hier. */
     val partial: Long = 0,
 )
+
+/** Was ein Gerät im Team tut oder täte. */
+@Serializable
+data class TeamPart(
+    val id: String,
+    /** Null, solange es noch kein Modell hat, das passt. */
+    val model: String?,
+    /** Wahr, wenn der Nutzer es so gewählt hat. */
+    val chosen: Boolean,
+    val best: String?,
+    val fits: List<String>,
+)
+
+/** [leader] ist das Gerät, das ein Team leiten würde. */
+@Serializable
+data class TeamView(val leader: String?, val parts: List<TeamPart>)
 
 @Serializable
 data class CardView(val name: String, val enabled: Boolean)
@@ -143,6 +167,7 @@ data class UiState(
     val session: SessionInfo? = null,
     val models: List<ModelView>,
     val studio: StudioView,
+    val team: TeamView,
     val pc: PcAccess? = null,
     val card: CardView? = null,
     val update: UpdateInfo? = null,
@@ -154,18 +179,27 @@ data class UiState(
 data class Message(val role: String, val content: String)
 
 @Serializable
-data class AskRequest(val messages: List<Message>, val think: Boolean = false)
+data class AskRequest(
+    val messages: List<Message>,
+    val think: Boolean = false,
+    /** Wahr, wenn der Fragende die Ereignisse step, plan und task kennt. */
+    val modern: Boolean = false,
+)
 
 /** Was beim Antworten an die Oberfläche fließt. */
 @Serializable
 data class ChatEvent(
-    /** members, draft, draft-done, thought, text, done oder error */
+    /** members, step, plan, task, draft, draft-done, thought, text, done oder error */
     val type: String,
     val text: String? = null,
     val member: String? = null,
     val members: List<Member>? = null,
     val tokens: Int? = null,
     val perSecond: Double? = null,
+    /** Die Titel der Aufgaben im Plan. */
+    val tasks: List<String>? = null,
+    /** Zu welcher Aufgabe das Ereignis gehört, ab 0 gezählt. */
+    val task: Int? = null,
 )
 
 @Serializable
@@ -180,6 +214,9 @@ data class Config(
     val pcAccess: Boolean = false,
     /** Startet von selbst, wenn ein anderes Programm fragt und noch nichts läuft. */
     val lastModel: String? = null,
+    /** Das Modell für die Arbeit im Team. Null heißt: das passendste. */
+    val team: String? = null,
+    val speeds: Map<String, Double> = emptyMap(),
     val apiKey: String = randomToken(16),
     /** Zuletzt bekannte Adressen: Kennung zu "host:port". */
     val known: Map<String, String> = emptyMap(),

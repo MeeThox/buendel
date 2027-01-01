@@ -1,7 +1,9 @@
 package de.buendel.core
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -104,6 +106,12 @@ class EngineProcess private constructor(
             http.disconnect()
         }
     }
+
+    /** Lässt das Modell kurz schreiben und sagt, wie viele Token es pro Sekunde schafft. */
+    fun speed(key: String): Double? = runCatching {
+        val body = """{"prompt":"Es war einmal ein Bauer, der","n_predict":24,"temperature":0,"cache_prompt":false,"ignore_eos":true}"""
+        json("POST", "/completion", key, body)["timings"]!!.jsonObject["predicted_per_second"]!!.jsonPrimitive.double
+    }.getOrNull()
 
     private fun connect(path: String, key: String, readMs: Int) = (URL("http://127.0.0.1:$port$path").openConnection() as HttpURLConnection).apply {
         connectTimeout = 1000

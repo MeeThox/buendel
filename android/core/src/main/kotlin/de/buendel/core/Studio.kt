@@ -56,6 +56,8 @@ data class PaintEvent(
     val data: String? = null,
     val device: String? = null,
     val seconds: Int? = null,
+    /** So hat der Teamleiter die Idee ausgearbeitet. */
+    val prompt: String? = null,
 )
 
 /** Was ein Gerät den anderen über seine Bilder erzählt. */
@@ -93,7 +95,7 @@ internal data class PauseRequest(val session: String)
 @Serializable
 internal data class PauseAnswer(val paused: Boolean)
 
-/** Rechnet Bilder: auf einem PC im Bündel, sonst auf einem Handy, das stark genug ist. */
+/** Rechnet Bilder: auf einem Handy, das stark genug ist, sonst auf einem PC. */
 internal class Studio(private val node: Node, private val folder: File) {
     private val model = Catalog.pictures
     private val able = node.platform.paintBinary != null
@@ -118,7 +120,7 @@ internal class Studio(private val node: Node, private val folder: File) {
     /** [peer] ist null, wenn es dieses Gerät selbst ist. */
     private class Place(val view: StudioPlace, val peer: Peer?)
 
-    /** Wer das Bildmodell schon hat, geht vor. Dann kommen PCs, weil sie viel schneller sind, und dann dieses Gerät. */
+    /** Wer das Bildmodell schon hat, geht vor. Dann kommen die Handys, denn ein PC leitet nur und springt ein, wenn keins kann. */
     private fun places(): List<Place> {
         val here = info()?.let { Place(StudioPlace(node.id, node.name, node.platform.kind, true, it), null) }
         val others = node.peers().filter { it.online }.mapNotNull { peer ->
@@ -126,7 +128,7 @@ internal class Studio(private val node: Node, private val folder: File) {
             info.studio?.let { Place(StudioPlace(peer.id, peer.name, info.kind, false, it), peer) }
         }
         return (listOfNotNull(here) + others).sortedWith(
-            compareBy({ !it.view.info.installed }, { it.view.kind != "pc" }, { !it.view.here }, { -(it.peer?.info?.card?.room ?: 0) }),
+            compareBy({ !it.view.info.installed }, { it.view.kind == "pc" }, { it.view.info.busy }, { !it.view.here }, { -(it.peer?.info?.card?.room ?: 0) }),
         )
     }
 
@@ -221,12 +223,23 @@ internal class Studio(private val node: Node, private val folder: File) {
         open.incrementAndGet()
         try {
             val place = places().firstOrNull() ?: node.refreshPeers().let { places().firstOrNull() } ?: throw HttpError(409, NOBODY)
-            val done = if (place.peer == null) draw(order, tell) else ask(place.peer, order, attach, tell)
+            // Andere Programme beschreiben schon genau, was sie wollen. Und eine Vorlage sieht der Teamleiter nicht.
+            val worked = if (program || order.sample != null || !place.view.info.installed) null else work(order.prompt, tell)
+            val job = if (worked == null) order else order.copy(prompt = worked)
+            val done = if (place.peer == null) draw(job, tell) else ask(place.peer, job, attach, tell)
             val file = keep(Base64.getDecoder().decode(done.data), program)
-            return done.copy(data = null, picture = file.name.removeSuffix(".png"))
+            return done.copy(data = null, picture = file.name.removeSuffix(".png"), prompt = worked)
         } finally {
             open.decrementAndGet()
         }
+    }
+
+    /** Der Teamleiter arbeitet die Idee aus. Läuft kein Team oder klappt es nicht, bleibt sie, wie sie ist. */
+    private fun work(idea: String, tell: (PaintEvent) -> Unit): String? {
+        val now = node.currentSession()?.takeIf { it.mode == Mode.TEAM && it.phase == Phase.READY } ?: return null
+        val leader = now.members.firstOrNull { it.id == now.chief }?.name ?: return null
+        tell(PaintEvent("step", "$leader arbeitet deine Idee aus", device = leader))
+        return node.chat.depict(idea)?.take(4000)
     }
 
     private fun check(order: PaintRequest) {
